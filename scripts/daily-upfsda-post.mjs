@@ -289,15 +289,57 @@ export function loadState(statePath) {
   }
 }
 
-export function pickBestNews(items, state) {
+const TITLE_STOPWORDS = new Set([
+  'में', 'की', 'का', 'के', 'को', 'से', 'पर', 'ने', 'है', 'हैं', 'था', 'थी', 'थे', 'और', 'या', 'भी', 'ही',
+  'नहीं', 'गया', 'गई', 'गए', 'किया', 'हुआ', 'हुई', 'हुए', 'लिए', 'साथ', 'एक', 'तो', 'यह', 'वह',
+  'in', 'on', 'at', 'of', 'to', 'for', 'the', 'and', 'or', 'with', 'from', 'by', 'is', 'are', 'was', 'were', 'a', 'an'
+]);
+
+const SKIP_SYNDICATORS = /\bmsn\.com\b/i;
+
+export function tokenizeTitle(title = '') {
+  return new Set(
+    String(title)
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .split(/\s+/)
+      .map((w) => w.trim())
+      .filter((w) => w.length >= 2 && !TITLE_STOPWORDS.has(w))
+  );
+}
+
+export function isDuplicateStory(candidateTitle, postedTitles = []) {
+  const cLower = String(candidateTitle || '').trim().toLowerCase();
+  const cTokens = tokenizeTitle(candidateTitle);
+  for (const prev of postedTitles.slice(0, 60)) {
+    const pLower = String(prev || '').trim().toLowerCase();
+    if (!pLower) continue;
+    if (cLower === pLower) return true;
+    const pTokens = tokenizeTitle(prev);
+    if (cTokens.size === 0 || pTokens.size === 0) continue;
+    let shared = 0;
+    for (const t of cTokens) {
+      if (pTokens.has(t)) shared += 1;
+    }
+    const minLen = Math.min(cTokens.size, pTokens.size);
+    if (shared >= 3 && shared / minLen >= 0.45) return true;
+  }
+  return false;
+}
+
+export function rankNewsCandidates(items, state) {
   const seenLinks = new Set(state.postedLinks);
-  const seenTitles = new Set(state.postedTitles.map((t) => t.toLowerCase()));
-  const scored = items
-    .filter((it) => !seenLinks.has(it.link) && !seenTitles.has(it.title.toLowerCase()))
+  const postedTitles = state.postedTitles || [];
+  return items
+    .filter((it) => !SKIP_SYNDICATORS.test(it.link || ''))
+    .filter((it) => !seenLinks.has(it.link) && !isDuplicateStory(it.title, postedTitles))
     .map((it) => ({ ...it, score: scoreArticle(it) }))
     .filter((it) => it.score >= 20)
     .sort((a, b) => b.score - a.score);
-  return scored[0] || null;
+}
+
+export function pickBestNews(items, state) {
+  return rankNewsCandidates(items, state)[0] || null;
 }
 
 async function fetchAllNews() {
@@ -937,9 +979,26 @@ async function main() {
   let sourcePhoto = null;
   if (!flags.forceEvergreen) {
     const items = await fetchAllNews();
-    article = pickBestNews(items, state);
+    const candidates = rankNewsCandidates(items, state).slice(0, 6);
+    // Prefer a candidate with a real photo and non-truncated headline
+    let fallbackArticle = null;
+    for (const cand of candidates) {
+      const photo = await fetchArticlePhoto(cand, flags.outDir);
+      if (isDuplicateStory(cand.title, state.postedTitles)) continue;
+      if (photo && !/\.\.\.$|…$/.test(cand.title)) {
+        article = cand;
+        sourcePhoto = photo;
+        break;
+      }
+      if (!fallbackArticle && !/\.\.\.$|…$/.test(cand.title)) {
+        fallbackArticle = { cand, photo };
+      }
+    }
+    if (!article && fallbackArticle) {
+      article = fallbackArticle.cand;
+      sourcePhoto = fallbackArticle.photo;
+    }
     if (article) {
-      sourcePhoto = await fetchArticlePhoto(article, flags.outDir);
       rewritten = await rewriteNewsWithGemini(article);
     }
   }
