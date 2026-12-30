@@ -1,0 +1,81 @@
+name: Daily UPFSDA Pharmacy News Post
+
+on:
+  schedule:
+    # 05:00 UTC = 10:30 AM IST daily
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Render image & print caption without posting to Facebook'
+        type: boolean
+        default: false
+      force_evergreen:
+        description: 'Skip RSS news and use the next verified UPFSDA tip card'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  daily-post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Devanagari font (Noto Sans Devanagari)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-core fontconfig
+          fc-cache -f
+
+      - name: Ensure Chromium / Chrome is available
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends chromium-browser || sudo apt-get install -y --no-install-recommends chromium
+          fi
+
+      - name: Run daily UPFSDA post pipeline
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          ARGS="--live"
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            ARGS="--dry-run"
+          fi
+          if [ "${{ github.event.inputs.force_evergreen }}" = "true" ]; then
+            ARGS="$ARGS --force-evergreen"
+          fi
+          node scripts/daily-upfsda-post.mjs $ARGS --out-dir=tmp-daily-post
+
+      - name: Upload rendered banner artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-upfsda-banner
+          path: tmp-daily-post/daily-post.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Commit updated dedupe state
+        if: github.event.inputs.dry_run != 'true'
+        run: |
+          if git diff --quiet data/fb-news-state.json 2>/dev/null; then
+            echo "No state change to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/fb-news-state.json
+          git commit -m "chore: update daily UPFSDA FB post state"
+          git push
