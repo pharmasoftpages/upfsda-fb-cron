@@ -10,8 +10,9 @@
  * Environment / Secrets:
  *   FB_PAGE_ID             (default: 1452178051321867; also read from .env.fb)
  *   FB_PAGE_ACCESS_TOKEN   (never-expiring Page token; also read from .env.fb)
- *   GROQ_API_KEY           (optional; rewrites top RSS headline into punchier Hindi)
- *   GROQ_MODEL             (optional; default: qwen/qwen3.8-27b)
+ *   GROQ_API_KEY           (optional; 1st AI rewriter — qwen/qwen3.8-27b)
+ *   AGNES_API_KEY          (optional; 2nd AI fallback — agnes-3.0-flash)
+ *   NVIDIA_API_KEY         (optional; 3rd AI fallback — nvidia/nemotron-3.5-bolt-e4b)
  *   CHROME_PATH            (optional; auto-detected)
  */
 
@@ -426,10 +427,32 @@ async function fetchArticlePhoto(article, outDir) {
   }
 }
 
-async function rewriteNewsWithGroq(article) {
-  const key = process.env.GROQ_API_KEY;
-  if (!key) return null;
-  const model = process.env.GROQ_MODEL || 'qwen/qwen3.8-27b';
+async function callOpenAiCompatibleJson({ url, apiKey, model, prompt, useJsonMode = true }) {
+  const body = {
+    model,
+    temperature: 0.3,
+    messages: [
+      { role: 'system', content: 'Output valid JSON only.' },
+      { role: 'user', content: prompt }
+    ]
+  };
+  if (useJsonMode) body.response_format = { type: 'json_object' };
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  let raw = data?.choices?.[0]?.message?.content || '';
+  raw = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+  const parsed = JSON.parse(raw);
+  if (!parsed.headline || !Array.isArray(parsed.bullets) || parsed.bullets.length === 0) return null;
+  if (FORBIDDEN_COPY_TERMS.test(JSON.stringify(parsed))) return null;
+  return parsed;
+}
+
+async function rewriteNewsWithAi(article) {
   const prompt = [
     'You are writing a short, high-trust Hindi Facebook post for pharmacy/medical store owners in Uttar Pradesh.',
     'STRICT RULES:',
@@ -442,33 +465,22 @@ async function rewriteNewsWithGroq(article) {
     `Snippet: ${article.description || ''}`
   ].join('\n');
 
-  try {
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${key}`
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0.3,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: 'Output valid JSON only.' },
-          { role: 'user', content: prompt }
-        ]
-      })
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    const raw = data?.choices?.[0]?.message?.content || '';
-    const parsed = JSON.parse(raw);
-    if (!parsed.headline || !Array.isArray(parsed.bullets) || parsed.bullets.length === 0) return null;
-    if (FORBIDDEN_COPY_TERMS.test(JSON.stringify(parsed))) return null;
-    return parsed;
-  } catch {
-    return null;
+  const providers = [
+    { name: 'groq', url: 'https://api.groq.com/openai/v1/chat/completions', apiKey: process.env.GROQ_API_KEY, model: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b', useJsonMode: true },
+    { name: 'agnes', url: process.env.AGNES_URL || 'https://apihub.agnes-ai.com/v1/chat/completions', apiKey: process.env.AGNES_API_KEY || process.env.AGNES_KEY, model: process.env.AGNES_MODEL || 'agnes-3.0-flash', useJsonMode: false },
+    { name: 'nvidia-nim', url: 'https://integrate.api.nvidia.com/v1/chat/completions', apiKey: process.env.NVIDIA_API_KEY, model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b', useJsonMode: false }
+  ];
+
+  for (const p of providers) {
+    if (!p.apiKey) continue;
+    try {
+      const result = await callOpenAiCompatibleJson({ ...p, prompt });
+      if (result) return { ...result, _provider: p.name };
+    } catch {
+      // Fall through to next provider
+    }
   }
+  return null;
 }
 
 const SOURCE_HANDLES = [
@@ -1006,7 +1018,7 @@ async function main() {
       sourcePhoto = fallbackArticle.photo;
     }
     if (article) {
-      rewritten = await rewriteNewsWithGroq(article);
+      rewritten = await rewriteNewsWithAi(article);
     }
   }
 
@@ -1036,7 +1048,7 @@ async function main() {
     sourceTitle: article?.title || null,
     sourceName: article?.source || null,
     sourceLink: article?.link || null,
-    usedGroq: !!rewritten,
+    aiProvider: rewritten?._provider || null,
     caption: post.caption
   }, null, 2));
 
