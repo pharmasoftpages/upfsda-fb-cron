@@ -10,7 +10,8 @@
  * Environment / Secrets:
  *   FB_PAGE_ID             (default: 1452178051321867; also read from .env.fb)
  *   FB_PAGE_ACCESS_TOKEN   (never-expiring Page token; also read from .env.fb)
- *   GEMINI_API_KEY         (optional; rewrites top RSS headline into punchier Hindi)
+ *   GROQ_API_KEY           (optional; rewrites top RSS headline into punchier Hindi)
+ *   GROQ_MODEL             (optional; default: qwen/qwen3.8-27b)
  *   CHROME_PATH            (optional; auto-detected)
  */
 
@@ -425,9 +426,10 @@ async function fetchArticlePhoto(article, outDir) {
   }
 }
 
-async function rewriteNewsWithGemini(article) {
-  const key = process.env.GEMINI_API_KEY;
+async function rewriteNewsWithGroq(article) {
+  const key = process.env.GROQ_API_KEY;
   if (!key) return null;
+  const model = process.env.GROQ_MODEL || 'qwen/qwen3.8-27b';
   const prompt = [
     'You are writing a short, high-trust Hindi Facebook post for pharmacy/medical store owners in Uttar Pradesh.',
     'STRICT RULES:',
@@ -441,20 +443,25 @@ async function rewriteNewsWithGemini(article) {
   ].join('\n');
 
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(key)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.3 }
-        })
-      }
-    );
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.3,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: 'Output valid JSON only.' },
+          { role: 'user', content: prompt }
+        ]
+      })
+    });
     if (!res.ok) return null;
     const data = await res.json();
-    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const raw = data?.choices?.[0]?.message?.content || '';
     const parsed = JSON.parse(raw);
     if (!parsed.headline || !Array.isArray(parsed.bullets) || parsed.bullets.length === 0) return null;
     if (FORBIDDEN_COPY_TERMS.test(JSON.stringify(parsed))) return null;
@@ -999,7 +1006,7 @@ async function main() {
       sourcePhoto = fallbackArticle.photo;
     }
     if (article) {
-      rewritten = await rewriteNewsWithGemini(article);
+      rewritten = await rewriteNewsWithGroq(article);
     }
   }
 
@@ -1029,7 +1036,7 @@ async function main() {
     sourceTitle: article?.title || null,
     sourceName: article?.source || null,
     sourceLink: article?.link || null,
-    usedGemini: !!rewritten,
+    usedGroq: !!rewritten,
     caption: post.caption
   }, null, 2));
 
